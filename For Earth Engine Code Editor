@@ -1,0 +1,203 @@
+/* ============================================================
+   AGRICULTURE SATELLITE IMAGING — Fully Dynamic Engine
+   ============================================================
+   HOW TO USE:
+   - Every farm visible on the map will now render NDVI colors.
+   - Click ANY visible field on the map to inspect its health metrics live.
+   ============================================================ */
+
+var PASSES = ['2026-05-12','2026-05-24','2026-06-05','2026-06-17','2026-06-29','2026-07-06'];
+
+var STRESSED = 'FF4D4D', MODERATE = 'FFD32D', HEALTHY = '2ECC71';
+var INK = '#FFFFFF', INK_MUTED = '#CCCCCC', PANEL = '#111111', PANEL_RAISED = '#1A1A1A';
+
+// ---------------------------------------------------------------
+// Country Boundaries & Dynamic Masking
+// ---------------------------------------------------------------
+var countries = ee.FeatureCollection('FAO/GAUL/2015/level0');
+var pakistan = countries.filter(ee.Filter.eq('ADM0_NAME', 'Pakistan'));
+var provinces = ee.FeatureCollection('FAO/GAUL/2015/level1').filter(ee.Filter.eq('ADM0_NAME', 'Pakistan'));
+
+var pakistanOutline = ee.Image().byte().paint(pakistan, 1, 2).visualize({ palette: [INK_MUTED] });
+var insideMask = ee.Image().byte().paint(pakistan, 1).unmask(0);
+var outsideOnly = insideMask.eq(0).selfMask();
+var outsideDark = outsideOnly.visualize({ palette: ['020203'] });
+
+// ---------------------------------------------------------------
+// Dynamic Processing Pipelines (Calculates everywhere)
+// ---------------------------------------------------------------
+function ndviForDate(dateStr, region) {
+  var d = ee.Date(dateStr);
+  var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(region)
+    .filterDate(d.advance(-4, 'day'), d.advance(4, 'day'))
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 40))
+    .mosaic();
+  return s2.normalizedDifference(['B8', 'B4']).rename('NDVI');
+}
+
+function classifiedLayerForDate(dateStr, bounds) {
+  var ndvi = ndviForDate(dateStr, bounds);
+  
+  // Isolate vegetation by masking out non-agricultural areas (NDVI < 0.1)
+  var agriculturalMask = ndvi.gte(0.1);
+  
+  var classified = ee.Image(0)
+    .where(ndvi.gte(0.55), 3)
+    .where(ndvi.gte(0.35).and(ndvi.lt(0.55)), 2)
+    .where(ndvi.lt(0.35), 1)
+    .updateMask(ndvi.mask().and(agriculturalMask));
+    
+  return classified.clip(bounds).visualize({ min: 1, max: 3, palette: [STRESSED, MODERATE, HEALTHY] });
+}
+
+// ---------------------------------------------------------------
+// Map Setup
+// ---------------------------------------------------------------
+var appMap = ui.Map();
+appMap.setOptions('SATELLITE');
+appMap.setCenter(73.02, 31.24, 13); // Centered over major agricultural zone
+appMap.style().set({ cursor: 'crosshair' });
+
+appMap.addLayer(outsideDark, {}, 'Outside Region', true, 0.6);
+appMap.addLayer(pakistanOutline, {}, 'Border Outline');
+
+var currentLayer = null;
+var currentIndex = 0;
+
+function renderPass(index) {
+  currentIndex = index;
+  var dateStr = PASSES[index];
+  
+  // Pull current map viewport bounds to optimize live computation speed
+  var viewBounds = appMap.getBounds({asGeometry: true});
+  var vis = classifiedLayerForDate(dateStr, viewBounds);
+  
+  var newLayer = ui.Map.Layer(vis, {}, 'NDVI ' + dateStr);
+  if (currentLayer) appMap.layers().remove(currentLayer);
+  appMap.layers().add(newLayer);
+  currentLayer = newLayer;
+  
+  dateLabel.setValue(dateStr);
+  passIndexLabel.setValue('PASS ' + (index + 1) + ' / ' + PASSES.length);
+  slider.setValue(index, false);
+}
+
+// Update the rendering dynamically if the user pans or zooms around new fields
+appMap.onChangeBounds(ui.util.debounce(function() { renderPass(currentIndex); }, 300));
+
+// ---------------------------------------------------------------
+// UI Sidebar
+// ---------------------------------------------------------------
+var mainPanel = ui.Panel({
+  style: { width: '340px', backgroundColor: PANEL, padding: '10px', border: '0px' }
+});
+
+var header = ui.Panel({ style: { backgroundColor: PANEL } });
+header.add(ui.Label('SENTINEL-2 · UNIVERSAL FIELD WATCH', { color: HEALTHY, fontSize: '10px', fontWeight: 'bold' }));
+header.add(ui.Label('Agriculture Satellite Imaging', { color: INK, fontSize: '20px', fontWeight: 'bold', margin: '6px 0' }));
+header.add(ui.Label('Click absolutely ANY agricultural field visible on your screen to analyze its health metrics.', { color: INK_MUTED, fontSize: '11px' }));
+mainPanel.add(header);
+
+var dateLabel = ui.Label(PASSES[0], { color: INK, fontWeight: 'bold', fontSize: '14px', backgroundColor: PANEL_RAISED });
+var passIndexLabel = ui.Label('PASS 1 / ' + PASSES.length, { color: INK_MUTED, fontSize: '10px', backgroundColor: PANEL_RAISED });
+var passRow = ui.Panel([dateLabel, passIndexLabel], ui.Panel.Layout.flow('horizontal'), { backgroundColor: PANEL_RAISED });
+
+var slider = ui.Slider({
+  min: 0, max: PASSES.length - 1, value: 0, step: 1,
+  style: { width: '290px', backgroundColor: PANEL_RAISED }
+});
+slider.onChange(function(v) { renderPass(Math.round(v)); });
+
+var btnPrev = ui.Button({ label: '◀ PREV', onClick: function() { renderPass((currentIndex - 1 + PASSES.length) % PASSES.length); }});
+var btnNext = ui.Button({ label: 'NEXT ▶', onClick: function() { renderPass((currentIndex + 1) % PASSES.length); }});
+var playbackRow = ui.Panel([btnPrev, btnNext], ui.Panel.Layout.flow('horizontal'), { backgroundColor: PANEL_RAISED });
+
+var passLog = ui.Panel({ style: { backgroundColor: PANEL_RAISED, padding: '12px', margin: '10px 0' } });
+passLog.add(passRow);
+passLog.add(slider);
+passLog.add(playbackRow);
+mainPanel.add(passLog);
+
+// ---------------------------------------------------------------
+// Dynamic Inspector Layer (Works on any coordinate click)
+// ---------------------------------------------------------------
+mainPanel.add(ui.Label('LIVE TARGET FIELD INSPECTOR', { color: INK_MUTED, fontSize: '10px', fontWeight: 'bold' }));
+var inspector = ui.Panel({ style: { backgroundColor: PANEL_RAISED, padding: '12px', margin: '5px 0' } });
+var inspectorName = ui.Label('Click any target plot on the map...', { color: INK, fontWeight: 'bold', fontSize: '13px', backgroundColor: PANEL_RAISED });
+var inspectorStatus = ui.Label('', { fontSize: '11px', fontWeight: 'bold', backgroundColor: PANEL_RAISED });
+var inspectorNdvi = ui.Label('', { color: INK, fontSize: '11px', backgroundColor: PANEL_RAISED });
+var inspectorError = ui.Label('', { color: INK, fontSize: '11px', backgroundColor: PANEL_RAISED });
+inspector.add(inspectorName).add(inspectorStatus).add(inspectorNdvi).add(inspectorError);
+mainPanel.add(inspector);
+
+function statusFor(ndvi) {
+  if (ndvi < 0.1) return { label: 'NON-VEGETATED SURFACE / BARE SOIL', color: INK_MUTED };
+  if (ndvi < 0.35) return { label: 'VEGETATION STRESS ANOMALY', color: STRESSED };
+  if (ndvi < 0.55) return { label: 'MODERATE VEGETATION HEALTH', color: MODERATE };
+  return { label: 'OPTIMAL VEGETATION CANOPY', color: HEALTHY };
+}
+
+appMap.onClick(function(coords) {
+  // Generate a dynamic 30-meter operational buffer around your mouse click
+  var clickPoint = ee.Geometry.Point([coords.lon, coords.lat]);
+  var targetFieldArea = clickPoint.buffer(30); 
+  
+  inspectorName.setValue('Sampling clicked coordinates...');
+  inspectorStatus.setValue('');
+  inspectorNdvi.setValue('');
+  inspectorError.setValue('');
+
+  // Drop a temporary marker on the map to show exactly where you clicked
+  var clickMarker = ui.Map.Layer(targetFieldArea, {color: 'FFFFFF'}, 'Selected Field Target');
+  if(appMap.layers().get(2)) { appMap.layers().set(2, clickMarker); } 
+  else { appMap.layers().add(clickMarker); }
+
+  var ndviImg = ndviForDate(PASSES[currentIndex], targetFieldArea);
+  var stats = ndviImg.reduceRegion({
+    reducer: ee.Reducer.mean().combine({ reducer2: ee.Reducer.stdDev(), sharedInputs: true }),
+    geometry: targetFieldArea,
+    scale: 10,
+    maxPixels: 1e6
+  });
+
+  stats.evaluate(function(s) {
+    if (!s || s.NDVI_mean === null || s.NDVI_mean === undefined) {
+      inspectorName.setValue('Coordinates Lat: ' + coords.lat.toFixed(4) + ' | Lon: ' + coords.lon.toFixed(4));
+      inspectorStatus.setValue('DATA UNAVAILABLE (CLOUD OBSCURED)');
+      inspectorStatus.style().set('color', '#FF9F43');
+      return;
+    }
+    
+    var mean = parseFloat(s.NDVI_mean);
+    var sd = parseFloat(s.NDVI_stdDev || 0);
+    var st = statusFor(mean);
+    var errorPct = Math.min(100, Math.round(sd * 300));
+
+    inspectorName.setValue('Coordinates Lat: ' + coords.lat.toFixed(4) + ' | Lon: ' + coords.lon.toFixed(4));
+    inspectorStatus.setValue(st.label);
+    inspectorStatus.style().set('color', st.color);
+    inspectorNdvi.setValue('Mean NDVI value: ' + mean.toFixed(3));
+    inspectorError.setValue('Confidence Variance Error: ' + errorPct + '%');
+  });
+});
+
+// ---------------------------------------------------------------
+// Legend Key Layout
+// ---------------------------------------------------------------
+var legendBody = ui.Panel({ style: { backgroundColor: PANEL } });
+function legendRow(color, text) {
+  var swatch = ui.Label('', { backgroundColor: color, padding: '6px 15px', margin: '0 10px 4px 0' });
+  legendBody.add(ui.Panel([swatch, ui.Label(text, { color: INK_MUTED, fontSize: '11px', backgroundColor: PANEL })], ui.Panel.Layout.flow('horizontal'), { backgroundColor: PANEL }));
+}
+legendRow(STRESSED, 'Crop Stress Anomaly (< 0.35)');
+legendRow(MODERATE, 'Moderate / Transitional Growth (0.35 - 0.55)');
+legendRow(HEALTHY, 'Dense Vegetative Canopy (> 0.55)');
+mainPanel.add(legendBody);
+
+ui.root.clear();
+ui.root.setLayout(ui.Panel.Layout.flow('horizontal'));
+ui.root.add(mainPanel);
+ui.root.add(appMap);
+
+renderPass(0);
